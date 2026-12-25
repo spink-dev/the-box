@@ -34,6 +34,7 @@ import torch
 from safetensors import safe_open
 from torch import Tensor
 from torch.nn import Module, Parameter
+from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig, PreTrainedModel
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME, cached_file
 
@@ -207,9 +208,15 @@ def _routed_forward(
     )
     chunk_size = max(1, UNPACKED_BYTES // expert_bytes)
 
-    for first in range(0, len(counts), chunk_size):
+    def compute(chunk_inputs: Tensor, first: int) -> Tensor:
+        """The outputs of the experts of one chunk, for all of the chunk's rows."""
         chunk_counts = counts[first : first + chunk_size]
-        rows: Any = slice(starts[first], starts[first] + sum(chunk_counts))
+        begin = starts[first]
+        end = begin + sum(chunk_counts)
+        chunk_group = group[begin:end] - first
+        chunk_position = position[begin:end]
+        chunk_outputs = torch.empty_like(chunk_inputs)
+        rows: Any = slice(None)
         gate_up = _unpack(module, "gate_up_proj", routed[first : first + chunk_size])
         down = _unpack(module, "down_proj", routed[first : first + chunk_size])
 
@@ -225,19 +232,38 @@ def _routed_forward(
                     [count <= limit for count in chunk_counts],
                     device=group.device,
                 )
-                rows = few[group[rows] - first].nonzero().squeeze(1) + rows.start
+                rows = few[chunk_group].nonzero().squeeze(1)
 
-            expert = group[rows] - first
-            batch = inputs.new_zeros(len(chunk_counts), width, inputs.shape[-1])
-            batch[expert, position[rows]] = inputs[rows]
+            expert = chunk_group[rows]
+            batch = chunk_inputs.new_zeros(
+                len(chunk_counts), width, chunk_inputs.shape[-1]
+            )
+            batch[expert, chunk_position[rows]] = chunk_inputs[rows]
             batch = torch.bmm(batch, gate_up.transpose(1, 2))
             batch = torch.bmm(module._apply_gate(batch), down.transpose(1, 2))
-            outputs[rows] = batch[expert, position[rows]]
+            chunk_outputs[rows] = batch[expert, chunk_position[rows]]
 
         for index, count in enumerate(chunk_counts):
             if count > limit:
-                rows = slice(starts[first + index], starts[first + index] + count)
-                outputs[rows] = module._apply_gate(inputs[rows] @ gate_up[index].T) @ down[index].T
+                start = starts[first + index] - begin
+                rows = slice(start, start + count)
+                chunk_outputs[rows] = (
+                    module._apply_gate(chunk_inputs[rows] @ gate_up[index].T)
+                    @ down[index].T
+                )
+
+        return chunk_outputs
+
+    for first in range(0, len(counts), chunk_size):
+        last = min(first + chunk_size, len(counts)) - 1
+        rows = slice(starts[first], starts[last] + counts[last])
+
+        if torch.is_grad_enabled() and inputs.requires_grad:
+            # Otherwise, the unpacked weights of every chunk would be kept for the
+            # backward pass, which is what packing them was meant to avoid.
+            outputs[rows] = checkpoint(compute, inputs[rows], first, use_reentrant=False)
+        else:
+            outputs[rows] = compute(inputs[rows], first)
 
     in_token_order = torch.empty_like(outputs)
     in_token_order[order] = outputs
