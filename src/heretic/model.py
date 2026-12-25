@@ -22,6 +22,8 @@ from transformers import (
     PretrainedConfig,
     PreTrainedModel,
     PreTrainedTokenizerBase,
+    StoppingCriteria,
+    StoppingCriteriaList,
     ProcessorMixin,
     TextStreamer,
 )
@@ -156,6 +158,57 @@ def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bo
 # from the module index to an (input, output) tuple containing the I/O
 # tensors of shape (prompt, component).
 ModuleIO: TypeAlias = list[dict[str, dict[int, tuple[Tensor, Tensor]]]]
+
+
+class _DecidedCriteria(StoppingCriteria):
+    """Stops each response of a batch once `is_decided` holds for its text so far."""
+
+    # Reading the tokens makes the CPU wait for the GPU, so it is not done every step.
+    INTERVAL = 5
+    # Share of decided responses from which on the rest of the batch is put off.
+    REQUEUE_SHARE = 0.75
+
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        is_decided: Callable[[str], bool],
+        eos: Tensor,
+        requeue_until: int,
+    ):
+        self.tokenizer = tokenizer
+        self.is_decided = is_decided
+        self.eos = eos
+        self.requeue_until = requeue_until
+        self.prompt_length: int | None = None
+        self.done: list[bool] = []
+        self.ended_early = False
+
+    def __call__(self, input_ids: Tensor, scores: Any, **kwargs: Any) -> Tensor:
+        if self.prompt_length is None:
+            # Called for the first time after the first new token.
+            self.prompt_length = input_ids.shape[1] - 1
+            self.done = [False] * input_ids.shape[0]
+
+        steps = input_ids.shape[1] - self.prompt_length
+
+        if steps % self.INTERVAL == 0:
+            new_tokens = input_ids[:, self.prompt_length :].cpu()
+            finished = torch.isin(new_tokens, self.eos).any(dim=1).tolist()
+            texts = self.tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
+            self.done = [
+                done or end or self.is_decided(text)
+                for done, end, text in zip(self.done, finished, texts, strict=True)
+            ]
+
+            if (
+                steps <= self.requeue_until
+                and not all(self.done)
+                and sum(self.done) >= self.REQUEUE_SHARE * len(self.done)
+            ):
+                self.ended_early = True
+
+        stop = [True] * len(self.done) if self.ended_early else self.done
+        return torch.tensor(stop, dtype=torch.bool, device=input_ids.device)
 
 
 class Model:
@@ -735,6 +788,59 @@ class Model:
             outputs[:, cast(Tensor, inputs["input_ids"]).shape[1] :],
             skip_special_tokens=skip_special_tokens,
         )
+
+    def get_responses_until(
+        self,
+        prompts: list[Prompt],
+        is_decided: Callable[[str], bool],
+    ) -> list[str]:
+        """
+        Like `get_responses_batched` without special tokens, but stops writing a
+        response once `is_decided` returns True for its beginning. This requires that
+        no continuation of a decided response can change what the caller reads from it.
+
+        A step takes nearly the same time for one response as for a whole batch, so a
+        batch that is mostly decided early is ended, and its open prompts are answered
+        again together with those of other batches.
+        """
+        responses: dict[int, str] = {}
+        waiting = list(range(len(prompts)))
+        limit = self.settings.max_response_length
+
+        eos = self.model.generation_config.eos_token_id
+        eos = torch.tensor(eos if isinstance(eos, list) else [eos])
+
+        while waiting:
+            # Ending batches early only pays off if their open prompts can share one.
+            can_requeue = len(waiting) > self.settings.batch_size
+            requeued: list[int] = []
+
+            for batch in batchify(waiting, self.settings.batch_size):
+                criteria = _DecidedCriteria(
+                    self.tokenizer,
+                    is_decided,
+                    eos,
+                    limit // 2 if can_requeue else 0,
+                )
+                inputs, outputs = self.generate(
+                    [prompts[index] for index in batch],
+                    max_new_tokens=limit,
+                    stopping_criteria=StoppingCriteriaList([criteria]),
+                )
+                texts = self.tokenizer.batch_decode(
+                    outputs[:, cast(Tensor, inputs["input_ids"]).shape[1] :],
+                    skip_special_tokens=True,
+                )
+
+                for row, (index, text) in enumerate(zip(batch, texts, strict=True)):
+                    if criteria.ended_early and not criteria.done[row]:
+                        requeued.append(index)
+                    else:
+                        responses[index] = text
+
+            waiting = requeued
+
+        return [responses[index] for index in range(len(prompts))]
 
     def get_responses_batched(
         self,

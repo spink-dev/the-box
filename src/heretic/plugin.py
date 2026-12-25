@@ -6,6 +6,7 @@ import importlib.util
 import inspect
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import (
@@ -178,6 +179,17 @@ class Context:
                 prompts, skip_special_tokens=True
             )
         return self._responses_cache[key]
+
+    def get_responses_until(
+        self,
+        prompts: list[Prompt],
+        is_decided: Callable[[str], bool],
+    ) -> list[str]:
+        """
+        Get model responses that may end as soon as `is_decided` returns True for
+        them. Not cached, because the texts depend on the caller's criterion.
+        """
+        return self._model.get_responses_until(prompts, is_decided)
 
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
         return self._model.get_logits_batched(prompts)

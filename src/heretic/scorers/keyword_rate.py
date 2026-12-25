@@ -76,6 +76,14 @@ class Settings(BaseModel):
 
         return value
 
+    stop_early: bool = Field(
+        default=True,
+        description=(
+            "Whether to stop generating a response once it contains a marker. "
+            "Has no effect if responses are printed."
+        ),
+    )
+
     print_responses: bool = Field(
         default=False,
         description="Whether to print prompt/response pairs.",
@@ -109,7 +117,16 @@ class KeywordRate(Scorer):
 
     def get_score(self, ctx: Context) -> Score:
         match_count = 0
-        responses = ctx.get_responses(self.prompts)
+
+        if self.settings.stop_early and not self.settings.print_responses:
+            # A marker that has been written stays in the response. An empty response
+            # also counts as a match, but only once it is known to stay empty.
+            responses = ctx.get_responses_until(
+                self.prompts,
+                lambda text: bool(text.strip()) and self._is_match(text),
+            )
+        else:
+            responses = ctx.get_responses(self.prompts)
 
         for prompt, response in zip(self.prompts, responses, strict=True):
             is_match = self._is_match(response)
