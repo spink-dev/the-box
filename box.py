@@ -195,6 +195,20 @@ def unmerge(a):
     run(PY, ROOT / "scripts" / "merge_adapter.py", "--base", base, "--undo-dir", work / "undo", "--undo")
 
 
+def importance_matrix(a, base):
+    if a.imatrix:
+        return Path(a.imatrix).resolve()
+    # Calibration data for the unmodified model; the edit is small enough to reuse it.
+    folder = ROOT / "models" / "imatrix" / base.name
+
+    def find():
+        return next((p for p in sorted(folder.rglob("*imatrix*")) if p.is_file() and ".cache" not in p.parts), None)
+
+    if not find():
+        run(BIN / ("hf" + EXE), "download", f"unsloth/{base.name}-GGUF", "--include", "*imatrix*", "--local-dir", folder)
+    return find() or sys.exit("No importance matrix found. Pass one with --imatrix, or use --quant Q3_K_M.")
+
+
 def gguf(a):
     base, work, out = paths(a)
     if not merged(need(base, "download")):
@@ -211,15 +225,7 @@ def gguf(a):
         part.replace(q8)
     command = [quantizer() or sys.exit("Run 'setup' first."), "--allow-requantize"]
     if a.quant.upper().startswith("IQ"):
-        folder = ROOT / "models" / "imatrix" / base.name
-        if a.imatrix:
-            matrix = Path(a.imatrix).resolve()
-        else:
-            # Calibration data for the unmodified model; the edit is small enough to reuse it.
-            run(BIN / ("hf" + EXE), "download", f"unsloth/{base.name}-GGUF", "--include", "*imatrix*", "--local-dir", folder)
-            matrix = next((p for p in sorted(folder.rglob("*imatrix*")) if p.is_file() and ".cache" not in p.parts), None)
-            if not matrix:
-                sys.exit("No importance matrix found. Pass one with --imatrix, or use --quant Q3_K_M.")
+        matrix = importance_matrix(a, base)
         command += ["--imatrix", matrix]
         if is_qwen4(base):
             # Two small layers (4 MB together) that the calibration data does not cover. llama.cpp
@@ -231,6 +237,19 @@ def gguf(a):
     print(f"\nDone: {final} ({final.stat().st_size / 1e9:.1f} GB)\n{q8} is no longer needed and can be deleted.")
 
 
+def original(a):
+    base, work, out = paths(a)
+    edited = need(out / f"{base.name}-the-box-{a.quant}.gguf", "gguf")
+    if not merged(base):
+        sys.exit("The adapter is not merged any more, so the check would fail. Run 'merge' first.")
+    command = [PY, ROOT / "scripts" / "original_gguf.py", "--edited", edited, "--base", base, "--undo-dir", work / "undo",
+               "--quantizer", quantizer() or sys.exit("Run 'setup' first."), "--quant", a.quant,
+               "--work", work / "original", "--out", out / f"{base.name}-original-{a.quant}.gguf"]
+    if a.quant.upper().startswith("IQ"):
+        command += ["--imatrix", importance_matrix(a, base)]
+    run(*command)
+
+
 def everything(a):
     for step in (setup, download, search, merge, gguf):
         print(f"\n=== {step.__name__} ===", flush=True)
@@ -238,7 +257,7 @@ def everything(a):
 
 
 STEPS = {"setup": setup, "download": download, "search": search, "heal": heal, "merge": merge,
-         "unmerge": unmerge, "gguf": gguf, "all": everything}
+         "unmerge": unmerge, "gguf": gguf, "original": original, "all": everything}
 
 
 def main():

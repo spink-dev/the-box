@@ -50,8 +50,9 @@ Linux and macOS: `bash run.sh setup`, and so on (not tested with a GPU yet).
 | `heal` | Optional: wins back quality the edit has cost, see below |
 | `merge` | Writes the edit into the weights, keeping the original tensors in `work/` |
 | `unmerge` | Restores the original weights |
+| `original` | Makes a copy of the finished GGUF with the original layers put back, to compare with. No download needed |
 | `gguf` | Converts and quantizes to `output/` |
-| `all` | Runs everything except `heal` and `unmerge` |
+| `all` | Runs everything except `heal`, `unmerge` and `original` |
 
 After the search, pick a trial with few refusals **and** a low KL divergence, ideally below about 0.1.
 
