@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import os
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -180,19 +181,34 @@ class Model:
         print()
         print(f"Loading model [bold]{settings.model}[/]...")
 
+        # Qwen4 keeps a tokenizer that needs remote code at the root of the repository,
+        # and the equivalent standard one, with a Jinja chat template, in a subfolder.
+        # The latter needs no custom code and can render a chat without tokenizing it.
+        # The root's processor wraps the former, and only full-model exports save it.
+        compat_directory = os.path.join(settings.model, "tokenizer-compat")
+        standard_tokenizer = (
+            compat_directory
+            if os.path.isfile(os.path.join(compat_directory, "tokenizer.json"))
+            and not os.path.isfile(os.path.join(settings.model, "tokenizer.json"))
+            else None
+        )
+
         # PreTrainedTokenizerBase is the "base class for all tokenizer backends"
         # according to the documentation.
         self.tokenizer = cast(
             PreTrainedTokenizerBase,
             AutoTokenizer.from_pretrained(
-                settings.model,
-                **self.revision_kwargs,
+                standard_tokenizer or settings.model,
+                **({} if standard_tokenizer else self.revision_kwargs),
             ),
         )
 
         # Multimodal models have a processor we'll want to save.
         self.processor = None
-        if get_model_class(settings.model) == AutoModelForImageTextToText:
+        if (
+            standard_tokenizer is None
+            and get_model_class(settings.model) == AutoModelForImageTextToText
+        ):
             self.processor = AutoProcessor.from_pretrained(
                 settings.model,
                 **self.revision_kwargs,
