@@ -429,6 +429,27 @@ def _load_into_ram(
             f"The weights of {name} in the checkpoint do not have the shape {shape} of the model."
         )
 
+    # With HERETIC_MMAP_DIR set, the parameter lives in a file that is memory-mapped
+    # instead of in RAM: only the rows a prompt looks up are read, and Windows can
+    # drop those pages again at any time. shared=True is what keeps the mapping from
+    # being charged against the commit limit (RAM + page file) on Windows.
+    mmap_dir = os.environ.get("HERETIC_MMAP_DIR")
+
+    if mmap_dir:
+        os.makedirs(mmap_dir, exist_ok=True)
+        numel = torch.Size(shape).numel()
+        path = os.path.join(mmap_dir, re.sub(r"[^\w.-]", "_", name) + ".bin")
+        with open(path, "wb") as file:
+            for key in keys:
+                piece_tensor = checkpoint.tensor(key).to(model.dtype).contiguous()
+                file.write(piece_tensor.view(torch.uint8).numpy())
+        weights = torch.from_file(path, shared=True, size=numel, dtype=model.dtype).view(shape)
+        model.get_submodule(owner_name)._parameters[parameter_name] = Parameter(
+            weights,
+            requires_grad=False,
+        )
+        return
+
     weights = torch.empty(shape, dtype=model.dtype)
     start = 0
 
@@ -575,6 +596,6 @@ def load_pretrained(
     )
 
     if ram_bytes:
-        print(f"* Kept [bold]{ram_bytes / 1024**3:.1f} GB[/] of parameters in system RAM")
+        print(f"* Kept [bold]{ram_bytes / 1024**3:.1f} GB[/] of parameters off the GPU")
 
     return loaded
