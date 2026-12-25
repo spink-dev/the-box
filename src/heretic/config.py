@@ -264,6 +264,18 @@ class Settings(BaseSettings):
         ),
     )
 
+    low_vram_moe: bool = Field(
+        default=False,
+        description=(
+            "Whether to load an MoE model whose experts are stored as fused 3-D parameters "
+            "(which bitsandbytes leaves in full precision) with those parameters packed to "
+            "4 bits, and to keep parameters the model excludes from device placement (such as "
+            "Qwen4's per-layer n-gram table) in system RAM instead of offloading whole layers. "
+            "Everything else goes to the first GPU: device_map and max_memory are ignored. "
+            "The packed model can only be exported as an adapter."
+        ),
+    )
+
     device_map: str | dict[str, int | str] = Field(
         default="auto",
         description="Device map to pass to Accelerate when loading the model.",

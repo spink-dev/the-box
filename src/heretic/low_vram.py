@@ -1,0 +1,580 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+"""
+Loads MoE models that do not fit the GPU the way Transformers places them.
+
+Two parts of such a model take most of its memory without any modifier touching them:
+
+* The routed experts. Recent Transformers keeps all experts of a layer in one 3-D
+  parameter instead of one linear module per expert, and bitsandbytes only replaces
+  linear modules, so with 4-bit quantization they stay in full precision. Here each
+  such parameter is packed into 4-bit blocks the moment it is loaded, and a forward
+  pass unpacks the experts its tokens are routed to.
+
+* Parameters the model itself declares too large for an accelerator
+  (`_no_placement_params`, such as Qwen4's per-layer n-gram table). Transformers keeps
+  them off the accelerator only when there is another GPU to move on to; on a single
+  GPU it offloads whole layers instead, and Heretic cannot work with offloaded layers.
+  Here they are left out of the device map: they stay in system RAM, which the model's
+  forward pass supports, and everything else goes to the GPU. They are also read from
+  the checkpoint here, piece by piece into memory allocated once: Transformers
+  assembles such a parameter from its stored shards with several times its size in
+  RAM, which for a table of tens of gigabytes is more than most machines have.
+"""
+
+import json
+import os
+import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import partial
+from typing import Any
+
+import torch
+from safetensors import safe_open
+from torch import Tensor
+from torch.nn import Module, Parameter
+from transformers import AutoConfig, PreTrainedModel
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME, cached_file
+
+from .utils import print
+
+# Instance attribute mapping the name of each packed parameter to its 4-bit blocks
+# and their scales, both with one row per expert, and to the shape and data type of
+# the original parameter.
+PACKED_ATTRIBUTE = "_packed_parameters"
+
+# Same scheme as Heretic's bitsandbytes configuration for linear modules.
+BLOCK_SIZE = 64
+QUANT_TYPE = "nf4"
+
+# Upper bound on the full-precision expert weights a forward pass holds at a time.
+UNPACKED_BYTES = 2**29
+
+# Upper bound on the rows of the padded batch that computes experts with few tokens
+# in one matrix product. Experts with more tokens than fit get a product of their own.
+PADDED_ROWS = 2**15
+
+
+def fused_parameter_names(module: Module) -> tuple[str, ...]:
+    """Returns the direct parameters of `module` holding one weight matrix per expert."""
+    num_experts = getattr(module, "num_experts", None)
+
+    if not isinstance(num_experts, int):
+        return ()
+
+    return tuple(
+        name
+        for name, parameter in module.named_parameters(recurse=False)
+        if parameter.ndim == 3 and parameter.shape[0] == num_experts
+    )
+
+
+def _pack(module: Module, name: str, value: Tensor):
+    from bitsandbytes.functional import quantize_4bit
+
+    shape = tuple(value.shape)
+    num_experts = shape[0]
+
+    if (shape[1] * shape[2]) % BLOCK_SIZE != 0:
+        # A block would then span two experts, and neither could be unpacked alone.
+        raise Exception(
+            f"low_vram_moe cannot pack {name}: the {shape[1]}x{shape[2]} weights of an expert "
+            f"do not divide into blocks of {BLOCK_SIZE}."
+        )
+
+    blocks, state = quantize_4bit(
+        value.detach().reshape(num_experts, -1),
+        blocksize=BLOCK_SIZE,
+        quant_type=QUANT_TYPE,
+    )
+
+    # The weights no longer exist as a parameter: nothing must count, move, save
+    # or wrap them as one.
+    module._parameters.pop(name, None)
+    # Transformers runs the model's weight initialization over every module after
+    # loading and relies on flags on the parameters to leave loaded ones alone.
+    # With the parameters gone, the module itself has to say it needs none.
+    module._is_hf_initialized = True
+
+    # A plain attribute rather than buffers: once loading is done, Transformers
+    # replaces every buffer the checkpoint does not contain with uninitialized
+    # memory, expecting the model's initialization to fill it in again.
+    if PACKED_ATTRIBUTE not in module.__dict__:
+        module.__dict__[PACKED_ATTRIBUTE] = {}
+        # An instance attribute takes precedence over the method of the class.
+        module.forward = partial(_forward, module, module.forward)
+
+    module.__dict__[PACKED_ATTRIBUTE][name] = (
+        blocks.reshape(num_experts, -1),
+        # The scale of a block is the largest magnitude in it, which is one of the
+        # weights, so their data type holds it exactly.
+        state.absmax.to(value.dtype).reshape(num_experts, -1),
+        shape,
+        value.dtype,
+    )
+
+
+def _unpack(module: Module, name: str, experts: Tensor | None = None) -> Tensor:
+    """Returns the weights of the given experts (by default all) in full precision."""
+    from bitsandbytes.functional import dequantize_4bit
+
+    blocks, scales, shape, dtype = module.__dict__[PACKED_ATTRIBUTE][name]
+
+    if experts is not None:
+        blocks = blocks[experts]
+        scales = scales[experts]
+
+    weights = torch.empty((blocks.shape[0], *shape[1:]), dtype=dtype, device=blocks.device)
+
+    dequantize_4bit(
+        blocks.reshape(-1, 1),
+        absmax=scales.reshape(-1).float(),
+        out=weights,
+        blocksize=BLOCK_SIZE,
+        quant_type=QUANT_TYPE,
+    )
+
+    return weights
+
+
+def _has_plain_gated_layout(module: Module) -> bool:
+    """
+    Whether each expert of `module` is the pair of bias-free matrices that
+    `_routed_forward` computes. The attributes are the ones Transformers gives
+    every experts class it can compute in more than one way.
+    """
+    return (
+        set(module.__dict__[PACKED_ATTRIBUTE]) == {"gate_up_proj", "down_proj"}
+        and getattr(module, "has_gate", False)
+        and not getattr(module, "has_bias", True)
+        and not getattr(module, "is_transposed", True)
+        and not getattr(module, "has_post_expert_norm", True)
+        and not getattr(module, "_is_expert_parallel", True)
+    )
+
+
+def _forward(module: Module, original_forward: Callable, *args: Any, **kwargs: Any) -> Any:
+    if _has_plain_gated_layout(module):
+        return _routed_forward(module, *args, **kwargs)
+
+    # Any other layout: all weights in full precision under the parameters' names
+    # is what the module's own forward pass expects to find.
+    names = list(module.__dict__[PACKED_ATTRIBUTE])
+
+    for name in names:
+        module.__dict__[name] = _unpack(module, name)
+
+    try:
+        return original_forward(*args, **kwargs)
+    finally:
+        for name in names:
+            module.__dict__.pop(name, None)
+
+
+def _routed_forward(
+    module: Module,
+    hidden_states: Tensor,
+    top_k_index: Tensor,
+    top_k_weights: Tensor,
+) -> Tensor:
+    """
+    Computes what the module's own forward pass computes, unpacking only the experts
+    that tokens are routed to. Generating one token for a batch of prompts uses a
+    fraction of the experts of a layer, and unpacking them is most of the work.
+    """
+    num_tokens, num_top_k = top_k_index.shape
+
+    # One row per pair of a token and an expert it is routed to, ordered by expert.
+    expert_ids, order = torch.sort(top_k_index.reshape(-1), stable=True)
+    routed, group, counts = torch.unique_consecutive(
+        expert_ids,
+        return_inverse=True,
+        return_counts=True,
+    )
+    starts = torch.cumsum(counts, dim=0) - counts
+    # The position of each row among the rows of its expert.
+    position = torch.arange(group.numel(), device=group.device) - starts[group]
+    inputs = hidden_states[order // num_top_k]
+    outputs = torch.empty_like(inputs)
+
+    counts = counts.tolist()
+    starts = starts.tolist()
+
+    packed = module.__dict__[PACKED_ATTRIBUTE]
+    expert_bytes = sum(
+        torch.Size(shape[1:]).numel() * dtype.itemsize for _, _, shape, dtype in packed.values()
+    )
+    chunk_size = max(1, UNPACKED_BYTES // expert_bytes)
+
+    for first in range(0, len(counts), chunk_size):
+        chunk_counts = counts[first : first + chunk_size]
+        rows: Any = slice(starts[first], starts[first] + sum(chunk_counts))
+        gate_up = _unpack(module, "gate_up_proj", routed[first : first + chunk_size])
+        down = _unpack(module, "down_proj", routed[first : first + chunk_size])
+
+        # All experts with few rows go through one padded batch: thousands of small
+        # matrix products per generated token would cost more than their arithmetic.
+        # An expert with more rows than the batch has room for gets its own product.
+        limit = PADDED_ROWS // len(chunk_counts)
+        width = max((count for count in chunk_counts if count <= limit), default=0)
+
+        if width > 0:
+            if max(chunk_counts) > limit:
+                few = torch.tensor(
+                    [count <= limit for count in chunk_counts],
+                    device=group.device,
+                )
+                rows = few[group[rows] - first].nonzero().squeeze(1) + rows.start
+
+            expert = group[rows] - first
+            batch = inputs.new_zeros(len(chunk_counts), width, inputs.shape[-1])
+            batch[expert, position[rows]] = inputs[rows]
+            batch = torch.bmm(batch, gate_up.transpose(1, 2))
+            batch = torch.bmm(module._apply_gate(batch), down.transpose(1, 2))
+            outputs[rows] = batch[expert, position[rows]]
+
+        for index, count in enumerate(chunk_counts):
+            if count > limit:
+                rows = slice(starts[first + index], starts[first + index] + count)
+                outputs[rows] = module._apply_gate(inputs[rows] @ gate_up[index].T) @ down[index].T
+
+    in_token_order = torch.empty_like(outputs)
+    in_token_order[order] = outputs
+
+    return (
+        (in_token_order.view(num_tokens, num_top_k, -1) * top_k_weights.unsqueeze(-1))
+        .sum(dim=1)
+        .to(hidden_states.dtype)
+    )
+
+
+@contextmanager
+def _packing_on_load(classes: dict[type, tuple[str, ...]]) -> Iterator[None]:
+    """
+    Packs the fused parameters of the given module classes as Transformers assigns
+    their loaded values, so that only one of them exists in full precision at a time.
+    """
+
+    def packing_setattr(names: tuple[str, ...], original: Callable) -> Callable:
+        def __setattr__(self: Module, name: str, value: Any):
+            placeholder = self.__dict__.get("_parameters", {}).get(name)
+
+            # Loading replaces the meta-device placeholder created at construction
+            # with the real weights. Nothing else assigns a real tensor over one.
+            if (
+                name in names
+                and isinstance(value, Tensor)
+                and not value.is_meta
+                and placeholder is not None
+                and placeholder.is_meta
+            ):
+                _pack(self, name, value)
+            else:
+                original(self, name, value)
+
+        return __setattr__
+
+    overridden = {cls: cls.__dict__.get("__setattr__") for cls in classes}
+
+    for cls, names in classes.items():
+        cls.__setattr__ = packing_setattr(names, cls.__setattr__)
+
+    try:
+        yield
+    finally:
+        for cls, original in overridden.items():
+            if original is None:
+                del cls.__setattr__
+            else:
+                cls.__setattr__ = original
+
+
+@contextmanager
+def _one_tensor_at_a_time() -> Iterator[None]:
+    """
+    Stops Transformers from reading checkpoint tensors ahead on worker threads, which
+    would put many full-precision expert tensors on the GPU before they are packed.
+    """
+    variable = "HF_DEACTIVATE_ASYNC_LOAD"
+    previous = os.environ.get(variable)
+    os.environ[variable] = "1"
+
+    try:
+        yield
+    finally:
+        if previous is None:
+            del os.environ[variable]
+        else:
+            os.environ[variable] = previous
+
+
+@contextmanager
+def _constructed_without(model_class: type, names: tuple[str, ...]) -> Iterator[None]:
+    """
+    Makes `model_class` come out of construction without the given parameters, so
+    that Transformers neither loads nor initializes them.
+    """
+    overridden = {
+        attribute: model_class.__dict__.get(attribute)
+        for attribute in ("__init__", "_keys_to_ignore_on_load_unexpected")
+    }
+    original_init = model_class.__init__
+
+    def __init__(self: Module, *args: Any, **kwargs: Any):
+        original_init(self, *args, **kwargs)
+
+        for name in names:
+            owner_name, _, parameter_name = name.rpartition(".")
+            owner = self.get_submodule(owner_name)
+            owner._parameters[parameter_name] = None
+            # Keeps the model's weight initialization, which runs over every
+            # module after loading, away from the missing parameter.
+            owner._is_hf_initialized = True
+
+    model_class.__init__ = __init__
+    # Their checkpoint entries are deliberately left unread, not unexpected.
+    model_class._keys_to_ignore_on_load_unexpected = [
+        *(getattr(model_class, "_keys_to_ignore_on_load_unexpected", None) or []),
+        *(re.escape(name) + "$" for name in names),
+    ]
+
+    try:
+        yield
+    finally:
+        for attribute, original in overridden.items():
+            if original is None:
+                delattr(model_class, attribute)
+            else:
+                setattr(model_class, attribute, original)
+
+
+class _Checkpoint:
+    """Reads individual tensors from the Safetensors checkpoint of a model."""
+
+    def __init__(self, model: str, **hub_kwargs: Any):
+        self._model = model
+        self._hub_kwargs = hub_kwargs
+        self._paths: dict[str, str] = {}
+
+        index = cached_file(
+            model,
+            SAFE_WEIGHTS_INDEX_NAME,
+            _raise_exceptions_for_missing_entries=False,
+            **hub_kwargs,
+        )
+
+        # Maps the name of each tensor to the name of the file that holds it.
+        self.files: dict[str, str]
+
+        if index is not None:
+            with open(index, encoding="utf-8") as file:
+                self.files = json.load(file)["weight_map"]
+        else:
+            with safe_open(self._path(SAFE_WEIGHTS_NAME), framework="pt") as file:
+                self.files = dict.fromkeys(file.keys(), SAFE_WEIGHTS_NAME)
+
+    def _path(self, filename: str) -> str:
+        if filename not in self._paths:
+            self._paths[filename] = cached_file(self._model, filename, **self._hub_kwargs)
+
+        return self._paths[filename]
+
+    def shape(self, key: str) -> tuple[int, ...]:
+        with safe_open(self._path(self.files[key]), framework="pt") as file:
+            return tuple(file.get_slice(key).get_shape())
+
+    def tensor(self, key: str) -> Tensor:
+        with safe_open(self._path(self.files[key]), framework="pt") as file:
+            return file.get_tensor(key)
+
+
+def _load_into_ram(
+    model: PreTrainedModel,
+    name: str,
+    shape: tuple[int, ...],
+    checkpoint: _Checkpoint,
+):
+    """
+    Loads a parameter into system RAM without ever holding more than the parameter
+    itself plus one of its stored pieces.
+    """
+    owner_name, _, parameter_name = name.rpartition(".")
+
+    if name in checkpoint.files:
+        keys = [name]
+    else:
+        # Stored in pieces (`<module>.shard_<n>.<parameter>`) that concatenate
+        # along the first dimension, in numerical order.
+        piece = re.compile(
+            re.escape(owner_name) + r"\.shard_(\d+)\." + re.escape(parameter_name) + "$"
+        )
+        numbered = sorted(
+            (int(match[1]), key)
+            for key in checkpoint.files
+            if (match := piece.match(key))
+        )
+        keys = [key for _, key in numbered]
+
+        if [number for number, _ in numbered] != list(range(len(numbered))):
+            keys = []
+
+    if not keys:
+        raise Exception(f"The weights of {name} were not found in the checkpoint.")
+
+    shapes = [checkpoint.shape(key) for key in keys]
+
+    if (sum(piece_shape[0] for piece_shape in shapes), *shapes[0][1:]) != shape:
+        raise Exception(
+            f"The weights of {name} in the checkpoint do not have the shape {shape} of the model."
+        )
+
+    weights = torch.empty(shape, dtype=model.dtype)
+    start = 0
+
+    for key, piece_shape in zip(keys, shapes):
+        weights[start : start + piece_shape[0]] = checkpoint.tensor(key)
+        start += piece_shape[0]
+
+    model.get_submodule(owner_name)._parameters[parameter_name] = Parameter(
+        weights,
+        requires_grad=False,
+    )
+
+
+def _concrete_class(model_class: Any, config: Any) -> type[PreTrainedModel]:
+    mapping = getattr(model_class, "_model_mapping", None)
+
+    if mapping is None:
+        return model_class
+
+    try:
+        return mapping[type(config)]
+    except KeyError:
+        raise Exception(
+            "low_vram_moe needs a model architecture that Transformers implements itself, "
+            f"but {type(config).__name__} is not one for {model_class.__name__}."
+        )
+
+
+def load_pretrained(
+    model_class: Any,
+    model: str,
+    low_vram_moe: bool,
+    **kwargs: Any,
+) -> PreTrainedModel:
+    """
+    Loads a model the way `model_class.from_pretrained` does, or, with
+    `low_vram_moe`, with fused expert parameters packed to 4 bits on the GPU and
+    parameters the model excludes from placement kept in system RAM.
+    """
+    if not low_vram_moe:
+        return model_class.from_pretrained(model, **kwargs)
+
+    if not torch.cuda.is_available():
+        raise Exception("low_vram_moe needs a CUDA device.")
+
+    device = torch.cuda.current_device()
+
+    revision_kwargs = {key: kwargs[key] for key in ("revision",) if key in kwargs}
+
+    config = AutoConfig.from_pretrained(
+        model,
+        trust_remote_code=kwargs.get("trust_remote_code"),
+        **revision_kwargs,
+    )
+    # Resolved before entering the meta-device context below: importing modeling
+    # code inside it breaks code that creates tensors at import time.
+    concrete_class = _concrete_class(model_class, config)
+
+    # The structure of the model, without any memory behind its weights.
+    with torch.device("meta"):
+        skeleton = concrete_class(config)
+
+    classes: dict[type, tuple[str, ...]] = {}
+    for module in skeleton.modules():
+        names = fused_parameter_names(module)
+        if names:
+            classes[type(module)] = names
+
+    unplaced_suffixes = tuple(getattr(skeleton, "_no_placement_params", None) or ())
+    kept_in_ram = {
+        name: tuple(parameter.shape)
+        for name, parameter in skeleton.named_parameters()
+        if name.endswith(unplaced_suffixes)
+    }
+
+    if not classes and not kept_in_ram:
+        raise Exception(
+            "low_vram_moe has nothing to do for this model: it has neither fused expert "
+            "parameters nor parameters excluded from device placement."
+        )
+
+    # Everything on the GPU, except what the model wants kept off accelerators,
+    # which is simply not placed.
+    device_map = {
+        name: device
+        for name in [
+            *(name for name, _ in skeleton.named_parameters()),
+            *(name for name, _ in skeleton.named_buffers()),
+        ]
+        if name not in kept_in_ram
+    }
+
+    del skeleton
+
+    kwargs["device_map"] = device_map
+    # Placement is explicit, so there is no budget to distribute.
+    kwargs.pop("max_memory", None)
+
+    with (
+        _packing_on_load(classes),
+        _constructed_without(concrete_class, tuple(kept_in_ram)),
+        _one_tensor_at_a_time(),
+    ):
+        loaded = model_class.from_pretrained(model, **kwargs)
+
+    if kept_in_ram:
+        checkpoint = _Checkpoint(model, **revision_kwargs)
+
+        for name, shape in kept_in_ram.items():
+            _load_into_ram(loaded, name, shape, checkpoint)
+
+    packed_bytes = 0
+    full_bytes = 0
+    packed_count = 0
+
+    for name, module in loaded.named_modules():
+        for parameter_name in fused_parameter_names(module):
+            parameter = module._parameters[parameter_name]
+
+            if parameter.is_meta:
+                raise Exception(
+                    f"The weights of {name}.{parameter_name} were not found in the checkpoint."
+                )
+
+            # Transformers built the model on a real device, so the weights were
+            # loaded in full before they could be packed.
+            _pack(module, parameter_name, parameter.to(device))
+
+        for blocks, scales, shape, dtype in module.__dict__.get(PACKED_ATTRIBUTE, {}).values():
+            packed_bytes += blocks.numel() + scales.numel() * scales.element_size()
+            full_bytes += torch.Size(shape).numel() * dtype.itemsize
+            packed_count += 1
+
+    if packed_count:
+        print(
+            f"* Packed [bold]{packed_count}[/] fused expert parameters to 4-bit blocks "
+            f"([bold]{packed_bytes / 1024**3:.1f} GB[/] instead of {full_bytes / 1024**3:.1f} GB)"
+        )
+
+    ram_bytes = sum(
+        parameter.numel() * parameter.element_size()
+        for parameter in loaded.parameters()
+        if parameter.device.type == "cpu"
+    )
+
+    if ram_bytes:
+        print(f"* Kept [bold]{ram_bytes / 1024**3:.1f} GB[/] of parameters in system RAM")
+
+    return loaded

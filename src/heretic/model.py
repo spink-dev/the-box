@@ -29,6 +29,7 @@ from transformers.generation import (
 )
 
 from .config import QuantizationMethod, Settings
+from .low_vram import load_pretrained
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
@@ -205,8 +206,10 @@ class Model:
                 if quantization_config is not None:
                     extra_kwargs["quantization_config"] = quantization_config
 
-                self.model = get_model_class(settings.model).from_pretrained(
+                self.model = load_pretrained(
+                    get_model_class(settings.model),
                     settings.model,
+                    settings.low_vram_moe,
                     dtype=dtype,
                     device_map=settings.device_map,
                     max_memory=self.max_memory,
@@ -353,6 +356,14 @@ class Model:
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PeftModel)
 
+        if self.settings.low_vram_moe:
+            # The packed expert weights are not parameters of the model anymore,
+            # so a model saved from here would be missing them.
+            raise Exception(
+                "A model loaded with low_vram_moe cannot be merged. "
+                'Export it as an adapter instead (export_strategy = "adapter").'
+            )
+
         # Check if we need special handling for quantized models
         if self.settings.quantization == QuantizationMethod.BNB_4BIT:
             # Quantized models need special handling - we must reload the base model
@@ -436,8 +447,10 @@ class Model:
         if quantization_config is not None:
             extra_kwargs["quantization_config"] = quantization_config
 
-        self.model = get_model_class(self.settings.model).from_pretrained(
+        self.model = load_pretrained(
+            get_model_class(self.settings.model),
             self.settings.model,
+            self.settings.low_vram_moe,
             dtype=self.dtype,
             device_map=self.settings.device_map,
             max_memory=self.max_memory,
