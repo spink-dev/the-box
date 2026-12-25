@@ -8,6 +8,7 @@ else stays the same byte for byte, so any difference between the two files is th
 Proof that the way is the same: the edited layers are rebuilt first, and must match the file.
 """
 import argparse
+import json
 import os
 import re
 import shutil
@@ -36,13 +37,22 @@ def gguf_name(name):
     return f"blk.{match[1]}.{NAMES[match[2]]}.weight"
 
 
-def read(folder, files):
+def arrange(name, data, config):
+    """llama.cpp stores the value heads of linear attention in another order than Transformers."""
+    keys, values = config.get("linear_num_key_heads"), config.get("linear_num_value_heads")
+    if "linear_attn." not in name or not keys or keys == values:
+        return data
+    rows, columns = data.shape
+    return data.reshape(rows, keys, values // keys, -1).swapaxes(1, 2).reshape(rows, columns).copy()
+
+
+def read(folder, files, config):
     """The layers in `files` (names from the undo folder), read from `folder`."""
     out = {}
     for file in files:
         with safe_open(file, framework="pt") as names, safe_open(folder / file.name, framework="pt") as f:
             for name in names.keys():
-                out[gguf_name(name)] = f.get_tensor(name).to(torch.float32).numpy()
+                out[gguf_name(name)] = arrange(name, f.get_tensor(name).to(torch.float32).numpy(), config)
     return out
 
 
@@ -95,13 +105,15 @@ def main():
     files = sorted(a.undo_dir.glob("*.safetensors"))
     if not files:
         sys.exit(f"No saved originals in {a.undo_dir}.")
+    config = json.loads((a.base / "config.json").read_text("utf-8"))
+    config = config.get("text_config", config)
     a.work.mkdir(parents=True, exist_ok=True)
     print("Reading the finished file...", flush=True)
     source = gguf.GGUFReader(a.edited)
     places = {t.name: (int(t.data_offset), int(t.n_bytes), t.tensor_type) for t in source.tensors}
 
     print("Rebuilding the edited layers, to check that they match the file...", flush=True)
-    edited = quantize(read(a.base, files), source, a, "edited")
+    edited = quantize(read(a.base, files, config), source, a, "edited")
     with open(a.edited, "rb") as f:
         for name, (kind, data) in edited.items():
             offset, size, want = places[name]
@@ -110,7 +122,7 @@ def main():
                 sys.exit(f"{name} does not match the finished file. Was it made from these weights? Nothing was written.")
     print(f"All {len(edited)} match.", flush=True)
 
-    original = quantize(read(a.undo_dir, files), source, a, "original")
+    original = quantize(read(a.undo_dir, files, config), source, a, "original")
     changed = [n for n in original if original[n] != edited[n]]
     print(f"{len(changed)} layers differ in the original.", flush=True)
     del source
