@@ -89,11 +89,13 @@ def get_quantizer():
     if quantizer():
         return
     want = r"bin-win-cpu-x64\.zip$" if WINDOWS else r"bin-macos-arm64\.tar\.gz$" if MAC else r"bin-ubuntu-x64\.tar\.gz$"
-    api = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
-    assets = json.load(urllib.request.urlopen(api, timeout=60))["assets"]
+    # Not /releases/latest: llama.cpp marks its builds as pre-releases, which that leaves out.
+    api = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30"
+    releases = json.load(urllib.request.urlopen(api, timeout=60))
+    assets = [asset for release in releases for asset in release["assets"]]
     asset = next((x for x in assets if re.search("^llama-.*" + want, x["name"])), None)
     if not asset:
-        sys.exit("No matching llama.cpp build in the latest release.")
+        sys.exit("No matching llama.cpp build in the latest releases.")
     target = ROOT / "tools" / "llama.cpp"
     target.mkdir(parents=True, exist_ok=True)
     archive = ROOT / "tools" / asset["name"]
@@ -158,13 +160,34 @@ def search(a):
                                  "HERETIC_MMAP_DIR": str(work / "table"),
                                  "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
     need(work / "adapter" / "adapter_model.safetensors", "search")
+    # A healed version of an earlier result does not belong to this one.
+    shutil.rmtree(work / "adapter-healed", ignore_errors=True)
+
+
+def heal(a):
+    base, work, _ = paths(a)
+    need(work / "adapter" / "adapter_model.safetensors", "search")
+    if merged(base):
+        sys.exit("These weights already contain an adapter. Run 'unmerge' first.")
+    config = Path(a.config) if a.config else ROOT / "config" / ("qwen4-24gb.toml" if is_qwen4(base) else "small-model.toml")
+    shutil.rmtree(work / "adapter-healed", ignore_errors=True)
+    command = [PY, "-m", "heretic.heal", "--model", base, "--adapter", work / "adapter",
+               "--output", work / "adapter-healed", "--steps", a.steps, "--micro-batch", a.micro_batch]
+    if a.prompts:
+        command += ["--prompts", Path(a.prompts).resolve()]
+    run(*command, cwd=work, env={"HERETIC_CONFIG_FILE": str(config.resolve()),
+                                 "HERETIC_MMAP_DIR": str(work / "table"),
+                                 "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
 
 
 def merge(a):
     base, work, _ = paths(a)
     need(work / "adapter" / "adapter_model.safetensors", "search")
+    healed = work / "adapter-healed"
+    adapter = healed if (healed / "adapter_model.safetensors").exists() and not a.no_heal else work / "adapter"
+    print(f"Merging {adapter.name}", flush=True)
     shutil.rmtree(work / "table", ignore_errors=True)  # only used during the search
-    run(PY, ROOT / "scripts" / "merge_adapter.py", "--base", base, "--adapter", work / "adapter", "--undo-dir", work / "undo")
+    run(PY, ROOT / "scripts" / "merge_adapter.py", "--base", base, "--adapter", adapter, "--undo-dir", work / "undo")
 
 
 def unmerge(a):
@@ -210,7 +233,7 @@ def everything(a):
         step(a)
 
 
-STEPS = {"setup": setup, "download": download, "search": search, "merge": merge,
+STEPS = {"setup": setup, "download": download, "search": search, "heal": heal, "merge": merge,
          "unmerge": unmerge, "gguf": gguf, "all": everything}
 
 
@@ -222,6 +245,10 @@ def main():
     p.add_argument("--imatrix", help="importance matrix to use instead of downloading one")
     p.add_argument("--config", help="search config to use instead of the one in config/")
     p.add_argument("--fast", action="store_true", help="judge answers by their first 30 tokens instead of 100")
+    p.add_argument("--steps", type=int, default=200, help="training steps of 'heal' (default: %(default)s)")
+    p.add_argument("--micro-batch", type=int, default=4, help="prompts per training step of 'heal' (default: %(default)s)")
+    p.add_argument("--prompts", help="text file with your own harmless prompts for 'heal', one per line")
+    p.add_argument("--no-heal", action="store_true", help="merge the result of the search even if a healed one exists")
     p.add_argument("--trials", type=int, help="number of trials")
     p.add_argument("--trial", type=int, help="pick this entry of the result list without asking (0 = first)")
     a = p.parse_args()

@@ -46,10 +46,11 @@ Linux and macOS: `bash run.sh setup`, and so on (not tested with a GPU yet).
 | `setup` | Installs Python packages and llama.cpp |
 | `download` | Gets the original weights (114 GB for Qwen4) |
 | `search` | Looks for the best edit. Stop it any time; running it again continues |
+| `heal` | Optional: wins back quality the edit has cost, see below |
 | `merge` | Writes the edit into the weights, keeping the original tensors in `work/` |
 | `unmerge` | Restores the original weights |
 | `gguf` | Converts and quantizes to `output/` |
-| `all` | Runs everything except `unmerge` |
+| `all` | Runs everything except `heal` and `unmerge` |
 
 After the search, pick a trial with few refusals **and** a low KL divergence, ideally below about 0.1.
 
@@ -64,6 +65,27 @@ After the search, pick a trial with few refusals **and** a low KL divergence, id
 The search settings are in `config/qwen4-24gb.toml`, and in `config/small-model.toml` for other models.
 The original example configs (`config.*.toml`) and all of Heretic's own options still work through the
 `the-box` command inside `.venv`.
+
+### Healing
+
+`heal` continues training the edit after the search, with the original model as the teacher. It is still in
+memory: it is the same model with the edit switched off. The edited model learns to
+
+- predict **every token** of answers to harmless prompts like the original does, and
+- keep starting its answers to refused prompts the way it does now.
+
+This matters because the search only looks at the first token of harmless answers, which
+[says little about lost quality](https://arxiv.org/abs/2611.17846). Four checks during training compare
+answers to held-out prompts and count refusals. The result is only kept if it is better, and `merge` then
+uses it automatically (`--no-heal` prevents that).
+
+| Option | Meaning |
+|---|---|
+| `--prompts my.txt` | Add your own harmless prompts, one per line. Best way to protect what you use the model for |
+| `--steps 200` | Training steps |
+| `--micro-batch 4` | Prompts per step. Lower it if you run out of GPU memory |
+
+Not measured on a GPU yet. It was tested on a tiny model on a CPU.
 
 ### Mac
 
