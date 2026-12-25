@@ -250,6 +250,22 @@ def original(a):
     run(*command)
 
 
+def vision(a):
+    """The part that reads images. The edit never touches it, so one file fits every version of the model."""
+    base, _, out = paths(a)
+    need(base / "config.json", "download")
+    if "vision_config" not in json.loads((base / "config.json").read_text("utf-8")):
+        sys.exit("This model cannot read images.")
+    out.mkdir(parents=True, exist_ok=True)
+    # Apps look for this name beside the model
+    final = out / "mmproj-F16.gguf"
+    part = out / "vision.part"
+    run(PY, ROOT / "src" / "llama.cpp" / "convert_hf_to_gguf.py", base, "--mmproj", "--outtype", "f16", "--outfile", part)
+    made = [f for f in (part, out / f"mmproj-{part.name}") if f.exists()]
+    made[0].replace(final)
+    print(f"\nDone: {final} ({final.stat().st_size / 1e9:.1f} GB). Keep it in the same folder as the model files.")
+
+
 def everything(a):
     for step in (setup, download, search, merge, gguf):
         print(f"\n=== {step.__name__} ===", flush=True)
@@ -257,7 +273,7 @@ def everything(a):
 
 
 STEPS = {"setup": setup, "download": download, "search": search, "heal": heal, "merge": merge,
-         "unmerge": unmerge, "gguf": gguf, "original": original, "all": everything}
+         "unmerge": unmerge, "gguf": gguf, "original": original, "vision": vision, "all": everything}
 
 
 def main():
