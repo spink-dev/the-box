@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import math
+
 from pydantic import BaseModel, Field, field_validator
 from rich.markup import escape
 
@@ -114,6 +116,43 @@ class KeywordRate(Scorer):
         )
         self.prompts = ctx.load_prompts(self.settings.prompts)
         print(f"* [bold]{len(self.prompts)}[/] prompts loaded")
+
+    def get_score_up_to(self, ctx: Context, limit: float) -> Score:
+        """
+        Like `get_score`, but gives up as soon as the score is known to be at least
+        `limit`. The value is then the rate among the prompts tried so far.
+        """
+        if not self.settings.stop_early or self.settings.print_responses:
+            return self.get_score(ctx)
+
+        total = len(self.prompts)
+        # Counts are whole numbers: undo the rounding of the division they come from.
+        enough = max(1, math.ceil(limit * total - 1e-6))
+        responses = ctx.get_responses_until(
+            self.prompts,
+            lambda text: bool(text.strip()) and self._is_match(text),
+            enough,
+        )
+        tried = [response for response in responses if response is not None]
+        # An empty response may only be unfinished if the work was ended early.
+        matches = sum(bool(text.strip()) and self._is_match(text) for text in tried)
+
+        if matches < enough:
+            matches = sum(self._is_match(text) for text in tried)
+            return Score(
+                value=float(matches / total),
+                rich_display=f"[bold]{matches}[/]/{total}",
+                md_display=f"{matches}/{total}",
+            )
+
+        return Score(
+            value=max(float(matches / len(tried)), enough / total),
+            rich_display=(
+                f"at least [bold]{matches}[/]/{total} "
+                "[italic](stopped, an earlier trial is better)[/]"
+            ),
+            md_display=f"at least {matches}/{total}",
+        )
 
     def get_score(self, ctx: Context) -> Score:
         match_count = 0

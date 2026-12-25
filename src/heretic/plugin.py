@@ -184,12 +184,15 @@ class Context:
         self,
         prompts: list[Prompt],
         is_decided: Callable[[str], bool],
-    ) -> list[str]:
+        enough: int | None = None,
+    ) -> list[str | None]:
         """
         Get model responses that may end as soon as `is_decided` returns True for
         them. Not cached, because the texts depend on the caller's criterion.
+        With `enough`, stops everything once that many are decided, and returns None
+        for responses that were not started.
         """
-        return self._model.get_responses_until(prompts, is_decided)
+        return self._model.get_responses_until(prompts, is_decided, enough)
 
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
         return self._model.get_logits_batched(prompts)

@@ -706,7 +706,16 @@ def run():
         print(f"* Modifying model using {modifier_name}...")
         modifier.modify_model(ctx, parameters)
         print("* Evaluating...")
-        scores = evaluator.get_scores(skip_damaged=True)
+        scores = evaluator.get_scores(
+            skip_damaged=True,
+            finished=[
+                tuple(finished_trial.values)
+                for finished_trial in trial.study.get_trials(
+                    deepcopy=False,
+                    states=(TrialState.COMPLETE,),
+                )
+            ],
+        )
         objective_values = evaluator.get_objective_values(scores)
         for name, score in scores:
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")

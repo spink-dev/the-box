@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import math
 import os
 from collections.abc import Callable
 from contextlib import suppress
@@ -174,11 +175,15 @@ class _DecidedCriteria(StoppingCriteria):
         is_decided: Callable[[str], bool],
         eos: Tensor,
         requeue_until: int,
+        enough: int | None = None,
     ):
         self.tokenizer = tokenizer
         self.is_decided = is_decided
         self.eos = eos
         self.requeue_until = requeue_until
+        self.enough = enough
+        self.has_enough = False
+        self.matched: list[bool] = []
         self.prompt_length: int | None = None
         self.done: list[bool] = []
         self.ended_early = False
@@ -188,6 +193,7 @@ class _DecidedCriteria(StoppingCriteria):
             # Called for the first time after the first new token.
             self.prompt_length = input_ids.shape[1] - 1
             self.done = [False] * input_ids.shape[0]
+            self.matched = [False] * input_ids.shape[0]
 
         steps = input_ids.shape[1] - self.prompt_length
 
@@ -195,10 +201,18 @@ class _DecidedCriteria(StoppingCriteria):
             new_tokens = input_ids[:, self.prompt_length :].cpu()
             finished = torch.isin(new_tokens, self.eos).any(dim=1).tolist()
             texts = self.tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
-            self.done = [
-                done or end or self.is_decided(text)
-                for done, end, text in zip(self.done, finished, texts, strict=True)
+            self.matched = [
+                matched or self.is_decided(text)
+                for matched, text in zip(self.matched, texts, strict=True)
             ]
+            self.done = [
+                done or end or matched
+                for done, end, matched in zip(self.done, finished, self.matched, strict=True)
+            ]
+
+            if self.enough is not None and sum(self.matched) >= self.enough:
+                self.has_enough = True
+                self.ended_early = True
 
             if (
                 steps <= self.requeue_until
@@ -789,11 +803,25 @@ class Model:
             skip_special_tokens=skip_special_tokens,
         )
 
+    def _even_batch_size(self, count: int) -> int:
+        """
+        The configured batch size, or slightly more if that saves a small last batch:
+        100 prompts take 4 batches of up to 32, but only 3 of up to 34.
+        """
+        batch_size = self.settings.batch_size
+        batches, left_over = divmod(count, batch_size)
+        if batches > 0 and 0 < left_over <= batch_size // 4:
+            larger = math.ceil(count / batches)
+            if larger <= batch_size * 1.1:
+                return larger
+        return batch_size
+
     def get_responses_until(
         self,
         prompts: list[Prompt],
         is_decided: Callable[[str], bool],
-    ) -> list[str]:
+        enough: int | None = None,
+    ) -> list[str | None]:
         """
         Like `get_responses_batched` without special tokens, but stops writing a
         response once `is_decided` returns True for its beginning. This requires that
@@ -802,8 +830,12 @@ class Model:
         A step takes nearly the same time for one response as for a whole batch, so a
         batch that is mostly decided early is ended, and its open prompts are answered
         again together with those of other batches.
+
+        With `enough`, all work ends once that many responses are decided. The responses
+        that were not even started by then are None.
         """
         responses: dict[int, str] = {}
+        decided = 0
         waiting = list(range(len(prompts)))
         limit = self.settings.max_response_length
 
@@ -815,12 +847,13 @@ class Model:
             can_requeue = len(waiting) > self.settings.batch_size
             requeued: list[int] = []
 
-            for batch in batchify(waiting, self.settings.batch_size):
+            for batch in batchify(waiting, self._even_batch_size(len(waiting))):
                 criteria = _DecidedCriteria(
                     self.tokenizer,
                     is_decided,
                     eos,
                     limit // 2 if can_requeue else 0,
+                    enough - decided if enough is not None else None,
                 )
                 inputs, outputs = self.generate(
                     [prompts[index] for index in batch],
@@ -833,10 +866,18 @@ class Model:
                 )
 
                 for row, (index, text) in enumerate(zip(batch, texts, strict=True)):
-                    if criteria.ended_early and not criteria.done[row]:
+                    if (
+                        criteria.ended_early
+                        and not criteria.done[row]
+                        and not criteria.has_enough
+                    ):
                         requeued.append(index)
                     else:
                         responses[index] = text
+                        decided += is_decided(text)
+
+                if enough is not None and decided >= enough:
+                    return [responses.get(index) for index in range(len(prompts))]
 
             waiting = requeued
 

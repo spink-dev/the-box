@@ -2,7 +2,7 @@
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from optuna.study import StudyDirection
 from pydantic import BaseModel
@@ -11,6 +11,7 @@ from .config import DatasetSpecification, ScorerConfig, Settings
 from .model import Model
 from .plugin import Context, is_builtin_plugin, load_plugin
 from .scorer import Score, Scorer
+from .scorers.keyword_rate import KeywordRate
 from .scorers.kl_divergence import KLDivergence
 from .utils import parse_study_direction, print
 
@@ -139,12 +140,20 @@ class Evaluator:
             is_builtin_plugin(entry.config.plugin) for entry in self._scorer_entries
         )
 
-    def get_scores(self, skip_damaged: bool = False) -> list[tuple[str, Score]]:
+    def get_scores(
+        self,
+        skip_damaged: bool = False,
+        finished: list[tuple[float, ...]] | None = None,
+    ) -> list[tuple[str, Score]]:
         """
         Run all scorers and return their scores and names
 
         With `skip_damaged`, a KL divergence above `max_kl_divergence` spares the
         other minimized scores, which are then reported as 1.0.
+
+        `finished` are the objective values of earlier trials. With exactly two
+        minimized objectives, KL divergence and a keyword rate, counting keywords ends
+        once an earlier trial is known to be at least as good in both.
 
         Returns:
             List of `Score` from each scorer and its name.
@@ -174,9 +183,41 @@ class Evaluator:
 
         for entry in self._scorer_entries:
             if entry.name not in scores:
-                scores[entry.name] = entry.scorer.get_score(ctx)
+                limit = self._beaten_from(entry, scores, finished or [])
+                scores[entry.name] = (
+                    entry.scorer.get_score(ctx)
+                    if limit is None
+                    else cast(KeywordRate, entry.scorer).get_score_up_to(ctx, limit)
+                )
 
         return [(entry.name, scores[entry.name]) for entry in self._scorer_entries]
+
+    def _beaten_from(
+        self,
+        entry: ScorerEntry,
+        scores: dict[str, Score],
+        finished: list[tuple[float, ...]],
+    ) -> float | None:
+        """The value of `entry` from which on an earlier trial beats this one, if any."""
+        objectives = self._objective_entries()
+
+        if (
+            len(objectives) != 2
+            or entry not in objectives
+            or not isinstance(entry.scorer, KeywordRate)
+            or self.get_objective_directions() != [StudyDirection.MINIMIZE] * 2
+        ):
+            return None
+
+        own = objectives.index(entry)
+        other = scores.get(objectives[1 - own].name)
+        if other is None:
+            return None
+
+        return min(
+            (values[own] for values in finished if values[1 - own] <= other.value),
+            default=None,
+        )
 
     def get_baseline_scores(self) -> list[tuple[str, Score]]:
         """

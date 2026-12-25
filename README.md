@@ -18,6 +18,7 @@ possible. It searches for the best edit automatically and can then merge and qua
 | Fused experts are loaded in 4-bit, the 41 GB n-gram table is read from disk | Qwen4-35B-A3B fits in 24 GB of VRAM and 32 GB of RAM |
 | Answers stop as soon as they are clearly a refusal | Same scores, fewer steps |
 | Trials that break the model (KL divergence above `max_kl_divergence`) skip the refusal test | Failed trials end early, and no longer count as good |
+| Counting refusals ends once an earlier trial is known to be better in both scores | Losing trials end within seconds |
 | Up to 16 modules are edited side by side | Better GPU use during editing |
 | One script for setup, download, search, merge and GGUF | The merge needs RAM for one file instead of the whole model |
 
