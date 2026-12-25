@@ -65,6 +65,13 @@ The search settings are in `config/qwen4-24gb.toml`, and in `config/small-model.
 The original example configs (`config.*.toml`) and all of Heretic's own options still work through the
 `the-box` command inside `.venv`.
 
+### In Terseq Lab
+
+[Terseq Lab](https://github.com/spink-dev/terseq-lab) can run the-box as one of its engines: a run with the method
+`abliterate` starts from a model in the lab, charts refusals and KL divergence per trial, picks a trial by itself and
+stores the edited model with its history. `lab the-box install` sets it up; the guide is `docs/THE_BOX.md` there.
+`lab.py` in this folder is the side of the connection that belongs to the-box.
+
 ### Mac
 
 A finished GGUF runs on a Mac with llama.cpp. The search only works there for small models, for example
