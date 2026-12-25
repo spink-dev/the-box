@@ -560,6 +560,16 @@ class Model:
 
         return sorted(components)
 
+    @property
+    def chat_template_kwargs(self) -> dict[str, Any]:
+        # A thinking model's generation prompt ends inside a reasoning block, so
+        # both the refusal directions and the scores would be derived from the
+        # opening of the chain of thought rather than from the answer. Chat
+        # templates that don't know the flag simply ignore it.
+        if not self.settings.disable_thinking:
+            return {}
+        return {"enable_thinking": False}
+
     def _apply_system_role(
         self, messages: list[dict[str, str]]
     ) -> list[dict[str, str]]:
@@ -613,6 +623,7 @@ class Model:
                 tokenize=False,
                 # Overrides the function that templates call to get the current date.
                 strftime_now=strftime_fixed_date,
+                **self.chat_template_kwargs,
             ),
         )
 

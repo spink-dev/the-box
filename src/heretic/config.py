@@ -314,6 +314,16 @@ class Settings(BaseSettings):
         description="Maximum number of tokens to generate for each response.",
     )
 
+    disable_thinking: bool = Field(
+        default=False,
+        description=(
+            "Whether to pass enable_thinking=False to the chat template when generating "
+            "responses for direction extraction and evaluation. Thinking models otherwise "
+            "start their response inside a reasoning block, so scoring sees the opening of "
+            "the chain of thought instead of the answer. Templates without the flag ignore it."
+        ),
+    )
+
     response_prefix: str | None = Field(
         default=None,
         description=(

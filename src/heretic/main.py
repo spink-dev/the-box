@@ -523,6 +523,11 @@ def run():
                 dummy_messages,
                 add_generation_prompt=True,
                 tokenize=False,
+                # Render the probe with the same template flags as generate(), so
+                # that with thinking disabled a template which closes the CoT block
+                # itself is detected as such, rather than yielding a finalizer that
+                # generate() would then append after the already closed block.
+                **model.chat_template_kwargs,
             ),
         )
 
