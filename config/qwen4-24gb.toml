@@ -1,0 +1,31 @@
+# Qwen4-35B-A3B on one 24 GB NVIDIA card with 32 GB of RAM.
+# Settings that are not listed keep Heretic's defaults.
+quantization = "bnb_4bit"
+low_vram_moe = true         # 4-bit experts, n-gram table off the GPU
+disable_thinking = true      # judge answers, not thoughts
+max_response_length = 100    # Heretic's default; refusals show up early
+offload_outputs_to_cpu = true
+
+# Bigger is faster as long as it fits. Out of memory, or several GB of "shared GPU
+# memory" in the Windows Task Manager: 8, then 4.
+batch_size = 32
+
+# Above this, a trial has broken the model and its refusal test is skipped.
+max_kl_divergence = 1.0
+
+# Progress is saved after every trial, so a run can be stopped and continued.
+n_trials = 100
+n_startup_trials = 40
+
+export_strategy = "adapter"  # the only export low_vram_moe supports; 'merge' applies it
+modifiers = [ { plugin = "heretic.modifiers.ara.ARA" } ]
+scorers = [
+  { plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+  { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
+]
+
+[modifier.ARA]
+lora_rank = 50
+preserve_row_magnitudes = true
+tolerance_grad = 0.0         # do not skip modules with tiny gradients
+tolerance_change = 0.0

@@ -1,0 +1,3 @@
+# The versions this was tested with. Qwen4 MoE needs Transformers 5.26 or newer.
+transformers[kernels]==5.27.1
+huggingface-hub==2.8.0

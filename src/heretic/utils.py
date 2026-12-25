@@ -346,7 +346,7 @@ def get_readme_intro(
 
     return f"""# This is a {settings.modified_model_type} version of {
         model_link
-    }, made using [Heretic](https://heretic-project.org) v{version("heretic-llm")}
+    }, made using [the-box](https://github.com/spink-dev/the-box) v{version("the-box")}, based on [Heretic](https://github.com/p-e-w/heretic)
 {reproducibility_instructions}
 ## {modifier.modifier_name} parameters
 

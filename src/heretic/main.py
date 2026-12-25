@@ -195,13 +195,11 @@ def obtain_export_strategy(
 
 
 def run():
-    # Modified "Pagga" font from https://budavariam.github.io/asciiart-text/
-    print(f"[cyan]█░█░█▀▀░█▀▄░█▀▀░▀█▀░█░█▀▀[/]  v{version('heretic-llm')}")
     print(
-        "[cyan]█▀█░█▀▀░█▀▄░█▀▀░░█░░█░█░░[/]  [blue underline]https://heretic-project.org[/]"
+        f"[cyan bold]the-box[/] v{version('the-box')}  [blue underline]https://github.com/spink-dev/the-box[/]"
     )
     print(
-        "[cyan]▀░▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀▀▀[/]  [blue underline]https://github.com/p-e-w/heretic[/]"
+        "Based on Heretic by Philipp Emanuel Weidmann  [blue underline]https://github.com/p-e-w/heretic[/]"
     )
     print()
 

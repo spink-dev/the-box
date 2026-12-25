@@ -1,0 +1,14 @@
+# Small dense models without quantization. This is the one to use on a Mac:
+# low_vram_moe needs CUDA, so Qwen4-35B-A3B cannot be processed there.
+quantization = "none"
+disable_thinking = true
+offload_outputs_to_cpu = true
+batch_size = 0               # find the best size automatically
+max_batch_size = 32
+n_trials = 100
+n_startup_trials = 40
+export_strategy = "adapter"
+
+[modifier.ARA]
+tolerance_grad = 0.0
+tolerance_change = 0.0

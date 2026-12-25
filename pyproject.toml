@@ -1,7 +1,7 @@
 [project]
-name = "heretic-llm"
-version = "2.2.0.dev0"
-description = "Training-free language model modification"
+name = "the-box"
+version = "0.1.0"
+description = "A faster fork of Heretic for large MoE models on a single consumer GPU"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 authors = [
@@ -10,7 +10,7 @@ authors = [
 requires-python = ">=3.10"
 keywords = ["llm", "transformer", "abliteration"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Environment :: GPU",
     "Intended Audience :: Science/Research",
@@ -27,7 +27,7 @@ dependencies = [
     "accelerate~=1.15",
     "bitsandbytes~=0.50",
     "datasets~=5.0",
-    "huggingface-hub~=1.33",
+    "huggingface-hub~=2.8",
     "immutabledict~=4.3",
     "ipython~=8.39",
     "langdetect~=1.0",
@@ -44,7 +44,7 @@ dependencies = [
     "torch",  # version deliberately unspecified
     "torchvision",  # version deliberately unspecified
     "tqdm~=4.70",
-    "transformers[kernels]~=5.18",
+    "transformers[kernels]~=5.27",
 ]
 
 [dependency-groups]
@@ -54,14 +54,12 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://heretic-project.org"
-Documentation = "https://heretic-project.org/tutorial"
-Repository = "https://github.com/p-e-w/heretic.git"
-Issues = "https://github.com/p-e-w/heretic/issues"
-Changelog = "https://github.com/p-e-w/heretic/releases"
+Repository = "https://github.com/spink-dev/the-box.git"
+Issues = "https://github.com/spink-dev/the-box/issues"
+Upstream = "https://github.com/p-e-w/heretic"
 
 [project.scripts]
-heretic = "heretic.main:main"
+the-box = "heretic.main:main"
 
 [build-system]
 requires = ["uv_build>=0.12.21,<0.13.0"]

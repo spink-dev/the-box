@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""the-box: search, merge and quantize in one place. Started through run.ps1 or run.sh.
+
+Everything (Python, caches, sources, weights, results) stays in this folder.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+LLAMA = ("https://github.com/ggml-org/llama.cpp", "6db905fd7330a1684474c418282effaf8f418a6a")
+WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
+VENV = ROOT / ".venv"
+BIN = VENV / ("Scripts" if WINDOWS else "bin")
+PY = BIN / ("python.exe" if WINDOWS else "python")
+EXE = ".exe" if WINDOWS else ""
+QWEN4 = "Qwen/Qwen4-35B-A3B"
+
+ENV = os.environ | {
+    "HF_HOME": str(ROOT / "cache" / "hf"),
+    "TORCH_HOME": str(ROOT / "cache" / "torch"),
+    "UV_CACHE_DIR": str(ROOT / "cache" / "uv"),
+    "UV_PYTHON_INSTALL_DIR": str(ROOT / "tools" / "python"),
+    "PYTHONUTF8": "1",
+    # The optional speed-up kernels from the Hub need triton, which is missing on Windows.
+    # Without them Transformers uses its own PyTorch code: same result, somewhat slower.
+    "USE_HUB_KERNELS": os.environ.get("USE_HUB_KERNELS", "NO"),
+    "HF_HUB_DISABLE_SYMLINKS_WARNING": "1",
+}
+
+
+def run(*command, cwd=ROOT, env=None):
+    result = subprocess.run([str(c) for c in command], cwd=cwd, env=ENV | (env or {}))
+    if result.returncode:
+        sys.exit(f"\nFailed with code {result.returncode}: {Path(str(command[0])).name} {command[1] if len(command) > 1 else ''}")
+
+
+def need(path, step):
+    if not Path(path).exists():
+        sys.exit(f"Missing {path}. Run '{step}' first.")
+    return path
+
+
+def free_space(gigabytes):
+    free = shutil.disk_usage(ROOT).free / 1e9
+    if free < gigabytes:
+        sys.exit(f"This step needs about {gigabytes} GB of free space, {free:.0f} GB are left.")
+
+
+def checkout(name, repo, commit):
+    path = ROOT / "src" / name
+    if not (path / ".git").exists():
+        path.mkdir(parents=True, exist_ok=True)
+        run("git", "init", "-q", path)
+        run("git", "-C", path, "config", "core.autocrlf", "false")
+        run("git", "-C", path, "remote", "add", "origin", repo)
+    run("git", "-C", path, "fetch", "-q", "--depth", "1", "origin", commit)
+    run("git", "-C", path, "checkout", "-q", "-f", commit)
+    return path
+
+
+def setup(a):
+    llama = checkout("llama.cpp", *LLAMA)
+    uv = os.environ.get("KIT_UV") or shutil.which("uv") or sys.exit("uv not found. Start this through run.ps1 or run.sh.")
+    if not PY.exists():
+        run(uv, "venv", "--python", "3.12", VENV)
+    # --no-sources: pyproject.toml points PyTorch at a CPU-only index for tests.
+    run(uv, "pip", "install", "--python", PY, "--no-sources", "--torch-backend=auto",
+        "--override", ROOT / "overrides.txt", "-e", ROOT, llama / "gguf-py", "sentencepiece")
+    get_quantizer()
+    run(PY, "-c", "import torch, heretic, transformers.models.qwen4_moe; "
+                  "print('GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else "
+                  "'Apple MPS' if torch.backends.mps.is_available() else 'none')")
+
+
+def quantizer():
+    return next((ROOT / "tools" / "llama.cpp").rglob("llama-quantize" + EXE), None)
+
+
+def get_quantizer():
+    if quantizer():
+        return
+    want = r"bin-win-cpu-x64\.zip$" if WINDOWS else r"bin-macos-arm64\.tar\.gz$" if MAC else r"bin-ubuntu-x64\.tar\.gz$"
+    api = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+    assets = json.load(urllib.request.urlopen(api, timeout=60))["assets"]
+    asset = next((x for x in assets if re.search("^llama-.*" + want, x["name"])), None)
+    if not asset:
+        sys.exit("No matching llama.cpp build in the latest release.")
+    target = ROOT / "tools" / "llama.cpp"
+    target.mkdir(parents=True, exist_ok=True)
+    archive = ROOT / "tools" / asset["name"]
+    urllib.request.urlretrieve(asset["browser_download_url"], archive)
+    if archive.suffix == ".zip":
+        zipfile.ZipFile(archive).extractall(target)
+    else:
+        with tarfile.open(archive) as tar:
+            tar.extractall(target, filter="data")
+    archive.unlink()
+
+
+def paths(a):
+    name = a.model.split("/")[-1]
+    return ROOT / "models" / name, ROOT / "work" / name, ROOT / "output" / name
+
+
+def merged(base):
+    code = subprocess.run([PY, ROOT / "scripts" / "merge_adapter.py", "--base", base, "--undo-dir", base, "--check"], env=ENV).returncode
+    if code not in (0, 3):
+        sys.exit("Could not read the weight files. Run 'download' again.")
+    return code == 3
+
+
+def download(a):
+    need(PY, "setup")
+    base, _, _ = paths(a)
+    if any(base.glob("*.safetensors")) and merged(base):
+        sys.exit("These weights already contain an adapter. Run 'unmerge' before downloading again.")
+    if a.model == QWEN4 and not any(base.glob("*.safetensors")):
+        free_space(165)  # 114 GB weights + 41 GB table + some room
+    run(BIN / ("hf" + EXE), "download", a.model, "--local-dir", base)
+
+
+def is_qwen4(base):
+    return json.loads((base / "config.json").read_text("utf-8"))["model_type"].startswith("qwen4")
+
+
+def search(a):
+    base, work, _ = paths(a)
+    need(base / "config.json", "download")
+    if merged(base):
+        sys.exit("These weights already contain an adapter. Run 'unmerge' first.")
+    big = is_qwen4(base)
+    if big and MAC:
+        sys.exit("Qwen4 needs an NVIDIA GPU here. On a Mac use a small model, for example:\n"
+                 "  bash run.sh all --model Qwen/Qwen3-4B-Instruct-2507")
+    config = Path(a.config) if a.config else ROOT / "config" / ("qwen4-24gb.toml" if big else "small-model.toml")
+    work.mkdir(parents=True, exist_ok=True)
+    print("\nWhen the search is done, pick a trial: few refusals AND a KL divergence below about 0.1.\n"
+          "It is saved automatically. Then choose 'Exit program'.\n\n"
+          "Starting. The first start can stay silent for a few minutes.\n", flush=True)
+    command = [BIN / ("the-box" + EXE), "--model", base, "--model-action", "save",
+               "--save-directory", work / "adapter"]
+    if a.fast:
+        command += ["--max-response-length", 30]
+    if a.trials:
+        command += ["--n-trials", a.trials]
+    if a.trial is not None:
+        command += ["--trial-index", a.trial]
+    run(*command, cwd=work, env={"HERETIC_CONFIG_FILE": str(config.resolve()),
+                                 "HERETIC_MMAP_DIR": str(work / "table"),
+                                 "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
+    need(work / "adapter" / "adapter_model.safetensors", "search")
+
+
+def merge(a):
+    base, work, _ = paths(a)
+    need(work / "adapter" / "adapter_model.safetensors", "search")
+    shutil.rmtree(work / "table", ignore_errors=True)  # only used during the search
+    run(PY, ROOT / "scripts" / "merge_adapter.py", "--base", base, "--adapter", work / "adapter", "--undo-dir", work / "undo")
+
+
+def unmerge(a):
+    base, work, _ = paths(a)
+    run(PY, ROOT / "scripts" / "merge_adapter.py", "--base", base, "--undo-dir", work / "undo", "--undo")
+
+
+def gguf(a):
+    base, work, out = paths(a)
+    if not merged(need(base, "download")):
+        sys.exit("The adapter is not merged yet. Run 'merge' first.")
+    out.mkdir(parents=True, exist_ok=True)
+    q8 = work / "q8_0.gguf"
+    final = out / f"{base.name}-the-box-{a.quant}.gguf"
+    if a.model == QWEN4 and not q8.exists():
+        free_space(95)
+    if not q8.exists():
+        part = work / "q8_0.part.gguf"
+        command = [PY, ROOT / "src" / "llama.cpp" / "convert_hf_to_gguf.py", base, "--outtype", "q8_0", "--outfile", part]
+        run(*command, *(["--no-mtp"] if is_qwen4(base) else []))
+        part.replace(q8)
+    command = [quantizer() or sys.exit("Run 'setup' first."), "--allow-requantize"]
+    if a.quant.upper().startswith("IQ"):
+        folder = ROOT / "models" / "imatrix" / base.name
+        if a.imatrix:
+            matrix = Path(a.imatrix).resolve()
+        else:
+            # Calibration data for the unmodified model; the edit is small enough to reuse it.
+            run(BIN / ("hf" + EXE), "download", f"unsloth/{base.name}-GGUF", "--include", "*imatrix*", "--local-dir", folder)
+            matrix = next((p for p in sorted(folder.rglob("*imatrix*")) if p.is_file() and ".cache" not in p.parts), None)
+            if not matrix:
+                sys.exit("No importance matrix found. Pass one with --imatrix, or use --quant Q3_K_M.")
+        command += ["--imatrix", matrix]
+    part = final.with_suffix(".part")
+    run(*command, q8, part, a.quant)
+    part.replace(final)
+    print(f"\nDone: {final} ({final.stat().st_size / 1e9:.1f} GB)\n{q8} is no longer needed and can be deleted.")
+
+
+def everything(a):
+    for step in (setup, download, search, merge, gguf):
+        print(f"\n=== {step.__name__} ===", flush=True)
+        step(a)
+
+
+STEPS = {"setup": setup, "download": download, "search": search, "merge": merge,
+         "unmerge": unmerge, "gguf": gguf, "all": everything}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("step", choices=STEPS)
+    p.add_argument("--model", default=QWEN4)
+    p.add_argument("--quant", default="IQ3_XXS", help="llama.cpp type (default: %(default)s)")
+    p.add_argument("--imatrix", help="importance matrix to use instead of downloading one")
+    p.add_argument("--config", help="search config to use instead of the one in config/")
+    p.add_argument("--fast", action="store_true", help="judge answers by their first 30 tokens instead of 100")
+    p.add_argument("--trials", type=int, help="number of trials")
+    p.add_argument("--trial", type=int, help="pick this entry of the result list without asking (0 = first)")
+    a = p.parse_args()
+    STEPS[a.step](a)
+
+
+if __name__ == "__main__":
+    main()
