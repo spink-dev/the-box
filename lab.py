@@ -128,6 +128,12 @@ def train():
 
     config, data, out = read_json(os.environ["LAB_CONFIG"]), Path(os.environ["LAB_DATA"]), Path(os.environ["LAB_OUT"])
     p = read_params(config)
+    if resume := os.environ.get("LAB_RESUME"):
+        # The only checkpoint of a run is its result, so an attempt cut off after it has nothing left to do.
+        if not (Path(resume) / "the-box.json").is_file():
+            sys.exit("This checkpoint was not made by the-box.")
+        emit("done")
+        return
     if not os.environ.get("LAB_INIT"):
         sys.exit("the-box edits an existing model. Choose the checkpoint of an imported or fine-tuned model to start from.")
     init = Path(os.environ["LAB_INIT"])
