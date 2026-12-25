@@ -752,16 +752,18 @@ def run():
 
     if not reproduction_mode:
         study = optuna.create_study(
-            sampler=TPESampler(
-                n_startup_trials=settings.n_startup_trials,
-                n_ei_candidates=128,
-                multivariate=True,
-                seed=settings.seed,
-            ),
             storage=storage,
             directions=directions,
             study_name="heretic",
             load_if_exists=True,
+        )
+        # The sampler starts from its seed whenever the program does. With the same seed,
+        # a continued study would repeat the random trials that it began with.
+        study.sampler = TPESampler(
+            n_startup_trials=settings.n_startup_trials,
+            n_ei_candidates=128,
+            multivariate=True,
+            seed=(cast(int, settings.seed) + len(study.trials)) % 2**32,
         )
 
         write_plugin_settings_to_config()
