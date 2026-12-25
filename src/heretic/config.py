@@ -9,6 +9,7 @@ from pydantic import (
     BaseModel,
     Field,
     NonNegativeInt,
+    PositiveFloat,
     PositiveInt,
     field_validator,
 )
@@ -324,6 +325,15 @@ class Settings(BaseSettings):
     max_response_length: PositiveInt = Field(
         default=100,
         description="Maximum number of tokens to generate for each response.",
+    )
+
+    max_kl_divergence: PositiveFloat | None = Field(
+        default=1.0,
+        description=(
+            "Trials whose KL divergence is above this value count as failed: the other scorers, which "
+            "take most of the time, are skipped and assumed to have the worst result (1.0). A model this "
+            "damaged is useless even if it never refuses. Set to None to always run all scorers."
+        ),
     )
 
     disable_thinking: bool = Field(

@@ -11,6 +11,7 @@ from .config import DatasetSpecification, ScorerConfig, Settings
 from .model import Model
 from .plugin import Context, is_builtin_plugin, load_plugin
 from .scorer import Score, Scorer
+from .scorers.kl_divergence import KLDivergence
 from .utils import parse_study_direction, print
 
 
@@ -138,17 +139,44 @@ class Evaluator:
             is_builtin_plugin(entry.config.plugin) for entry in self._scorer_entries
         )
 
-    def get_scores(self) -> list[tuple[str, Score]]:
+    def get_scores(self, skip_damaged: bool = False) -> list[tuple[str, Score]]:
         """
         Run all scorers and return their scores and names
+
+        With `skip_damaged`, a KL divergence above `max_kl_divergence` spares the
+        other minimized scores, which are then reported as 1.0.
 
         Returns:
             List of `Score` from each scorer and its name.
         """
         ctx = Context(settings=self.settings, model=self.model)
-        return [
-            (entry.name, entry.scorer.get_score(ctx)) for entry in self._scorer_entries
-        ]
+        limit = self.settings.max_kl_divergence if skip_damaged else None
+        scores: dict[str, Score] = {}
+
+        if limit is not None:
+            for entry in self._scorer_entries:
+                if isinstance(entry.scorer, KLDivergence):
+                    scores[entry.name] = entry.scorer.get_score(ctx)
+
+            # Written this way, NaN counts as damaged, too.
+            if not all(score.value <= limit for score in scores.values()):
+                for entry in self._scorer_entries:
+                    if (
+                        entry.name not in scores
+                        and parse_study_direction(entry.config.optimization)
+                        == StudyDirection.MINIMIZE
+                    ):
+                        scores[entry.name] = Score(
+                            value=1.0,
+                            rich_display="[italic]skipped, model too damaged[/]",
+                            md_display="*skipped*",
+                        )
+
+        for entry in self._scorer_entries:
+            if entry.name not in scores:
+                scores[entry.name] = entry.scorer.get_score(ctx)
+
+        return [(entry.name, scores[entry.name]) for entry in self._scorer_entries]
 
     def get_baseline_scores(self) -> list[tuple[str, Score]]:
         """

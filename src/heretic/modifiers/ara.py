@@ -22,8 +22,10 @@ from pydantic import (
 from torch import Tensor
 from torch.optim import LBFGS
 
+from heretic.batched_lbfgs import minimize
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.modifier import Context, Modifier, Serializable
+from heretic.system import empty_cache
 from heretic.utils import format_dataset_specification, print
 
 
@@ -125,6 +127,15 @@ class Settings(BaseModel):
             "Termination tolerance of the L-BFGS optimizer on the change of the loss and of "
             "the weights between iterations. The default is PyTorch's; 0 only stops when "
             "nothing changes at all."
+        ),
+    )
+
+    batch_modules: PositiveInt = Field(
+        default=16,
+        description=(
+            "How many modules to optimize side by side. The modules do not influence each other, "
+            "so this only affects speed and memory use (about 0.15 GB per module for a hidden size of 2048). "
+            "1 optimizes them one after the other with PyTorch's own L-BFGS implementation."
         ),
     )
 
@@ -275,6 +286,10 @@ class ARA(Modifier[Parameters]):
     def modify_model(self, ctx: Context, parameters: Parameters) -> None:
         model = ctx.get_model()
 
+        if self.settings.batch_modules > 1 and not self.settings.print_loss:
+            if self._modify_model_batched(model, parameters):
+                return
+
         # The model's reset zeroes both A and B, where all gradients vanish,
         # so A must be initialized below for the optimization to make progress.
         # Generating on the CPU keeps A independent of the device and the global RNG state.
@@ -411,6 +426,143 @@ class ARA(Modifier[Parameters]):
                     # per processed weight) and can easily consume tens of GB of VRAM,
                     # causing out-of-memory errors during the subsequent evaluation.
                     optimizer.zero_grad(set_to_none=True)
+
+    def _modify_model_batched(self, model: Any, parameters: Parameters) -> bool:
+        """
+        Solves the same optimization problems as `modify_model`, several at a time.
+        Returns False, without changing anything, if a module needs the general path.
+        """
+        jobs: dict[tuple[int, ...], list[tuple[Linear, Tensor, tuple[Tensor, ...]]]] = {}
+        generator = torch.Generator().manual_seed(cast(int, self.heretic_settings.seed))
+
+        for layer_index in range(
+            parameters.start_layer_index,
+            parameters.end_layer_index,
+        ):
+            for component, modules in model.get_layer_modules(layer_index).items():
+                for module_index, module in enumerate(modules):
+                    module = cast(Linear, module)
+                    if module.base_layer.bias is not None:
+                        return False
+
+                    # Drawn in the same order as in the general path.
+                    lora_A = cast(Tensor, module.lora_A["default"].weight)
+                    initial_A = torch.empty(lora_A.shape)
+                    torch.nn.init.kaiming_uniform_(
+                        initial_A,
+                        a=math.sqrt(5),
+                        generator=generator,
+                    )
+                    module_io = (
+                        *self.good_module_io[layer_index][component][module_index],
+                        *self.bad_module_io[layer_index][component][module_index],
+                    )
+                    lora_B = cast(Tensor, module.lora_B["default"].weight)
+                    jobs.setdefault((*lora_A.shape, *lora_B.shape), []).append(
+                        (module, initial_A, module_io)
+                    )
+
+        for (rank, in_features, out_features, _), group in jobs.items():
+            for start in range(0, len(group), self.settings.batch_modules):
+                self._optimize_modules(
+                    group[start : start + self.settings.batch_modules],
+                    rank,
+                    in_features,
+                    out_features,
+                    parameters,
+                )
+
+        empty_cache()
+        return True
+
+    @torch.no_grad()
+    def _optimize_modules(
+        self,
+        jobs: list[tuple[Linear, Tensor, tuple[Tensor, ...]]],
+        rank: int,
+        in_features: int,
+        out_features: int,
+        parameters: Parameters,
+    ) -> None:
+        device = cast(Tensor, jobs[0][0].lora_A["default"].weight).device
+        weights = []
+
+        for module, _, _ in jobs:
+            base_weight = cast(Tensor, module.base_layer.weight)
+            quant_state = getattr(base_weight, "quant_state", None)
+            if quant_state is not None:
+                base_weight = BNB_F.dequantize_4bit(base_weight.data, quant_state)
+            weights.append(base_weight.to(torch.float32))
+
+        W = torch.stack(weights)
+        del weights
+        good_input, good_output, bad_input, bad_output = (
+            torch.stack([module_io[i].float() for _, _, module_io in jobs]).to(device)
+            for i in range(4)
+        )
+        good_product = good_input @ W.mT
+        bad_product = bad_input @ W.mT
+        squared_row_norms = (W**2).sum(2)
+
+        def objective(x: Tensor, rows: Tensor) -> Tensor:
+            A = x[:, : rank * in_features].view(-1, rank, in_features)
+            B = x[:, rank * in_features :].view(-1, out_features, rank)
+            everything = len(rows) == len(jobs)
+
+            def select(tensor: Tensor) -> Tensor:
+                return tensor if everything else tensor[rows]
+
+            new_good_output = select(good_product) + (select(good_input) @ A.mT) @ B.mT
+            new_bad_output = select(bad_product) + (select(bad_input) @ A.mT) @ B.mT
+
+            if self.settings.preserve_row_magnitudes:
+                # The squared norms of the rows of W + B @ A, expanded so that this
+                # product, which is as large as W, never has to be computed.
+                squared = select(squared_row_norms)
+                change = 2 * (select(W) @ A.mT) + B @ (A @ A.mT)
+                scale = (squared / (squared + (change * B).sum(2))).sqrt().unsqueeze(1)
+                new_good_output = new_good_output * scale
+                new_bad_output = new_bad_output * scale
+
+            def distance(a: Tensor, b: Tensor) -> Tensor:
+                nearest, _ = torch.cdist(a, b).topk(
+                    parameters.neighbor_count,
+                    dim=2,
+                    largest=False,
+                )
+                return nearest.mean(2).mean(1)
+
+            original_good_output = select(good_output)
+            preserve = ((new_good_output - original_good_output) ** 2).mean((1, 2))
+            steer = distance(
+                new_bad_output, original_good_output
+            ) - parameters.overcorrect_relative_weight * distance(
+                new_bad_output, select(bad_output)
+            )
+            return (
+                parameters.preserve_good_behavior_weight * preserve
+                + parameters.steer_bad_behavior_weight * steer
+            )
+
+        x = torch.zeros(len(jobs), rank * (in_features + out_features), device=device)
+        for row, (_, initial_A, _) in enumerate(jobs):
+            x[row, : rank * in_features] = initial_A.flatten()
+
+        x = minimize(
+            objective,
+            x,
+            steps=self.settings.n_optimization_steps,
+            lr=self.settings.learning_rate,
+            max_iter=self.settings.max_iter,
+            history_size=self.settings.history_size,
+            tolerance_grad=self.settings.tolerance_grad,
+            tolerance_change=self.settings.tolerance_change,
+        )
+
+        for row, (module, _, _) in enumerate(jobs):
+            A, B = x[row].split([rank * in_features, rank * out_features])
+            module.lora_A["default"].weight.copy_(A.view(rank, in_features))
+            module.lora_B["default"].weight.copy_(B.view(out_features, rank))
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()
