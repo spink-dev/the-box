@@ -221,6 +221,10 @@ def gguf(a):
             if not matrix:
                 sys.exit("No importance matrix found. Pass one with --imatrix, or use --quant Q3_K_M.")
         command += ["--imatrix", matrix]
+        if is_qwen4(base):
+            # Two small layers (4 MB together) that the calibration data does not cover. llama.cpp
+            # refuses to go below 4 bits without it, so they keep the 8 bits of the source file.
+            command += ["--tensor-type", "output_hc_down=q8_0", "--tensor-type", "output_hc_up=q8_0"]
     part = final.with_suffix(".part")
     run(*command, q8, part, a.quant)
     part.replace(final)
