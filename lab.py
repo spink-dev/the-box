@@ -232,7 +232,9 @@ def search(work, max_kl, stop):
             if len(done) == 1:
                 emit("metric", step=0, values=scores_of(trial, "baseline"))
             within = [s["refusals"] for s in map(scores_of, done) if s["kl_divergence"] <= max_kl]
-            values = scores_of(trial) | ({"best_refusals": min(within)} if within else {})
+            # A trial that broke the model is not asked for refusals; the 1.0 it gets instead would look like a result.
+            skipped = {s["name"].lower().replace(" ", "_") for s in trial.user_attrs["scores"] if s["score"].get("md_display") == "*skipped*"}
+            values = {k: v for k, v in scores_of(trial).items() if k not in skipped} | ({"best_refusals": min(within)} if within else {})
             emit("metric", step=trial.number + 1, values=values)
 
         def with_report(objective, **kw):
