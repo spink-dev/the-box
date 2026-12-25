@@ -209,6 +209,22 @@ def importance_matrix(a, base):
     return find() or sys.exit("No importance matrix found. Pass one with --imatrix, or use --quant Q3_K_M.")
 
 
+# Qwen4 steers every layer through small ones: the mixing between its four streams (hc), the shared expert, the
+# keys of the lookup table and the decay of the linear attention. They are tiny but matter a lot, so they are not squeezed to 2 or 3 bits: at 8
+# bits all of them together take 0.7 GB. The experts, which are 90% of the model in memory, get the chosen type.
+KEEP = {
+    r"hc_[a-z_]*(up|down|inject)\.weight": "q8_0",
+    r"\.ffn_(up|down|gate)_shexp\.weight": "q8_0",
+    r"\.attn_(q|k|v|output)\.weight": "q8_0",
+    r"\.ssm_beta_alpha\.weight": "q8_0",
+    r"ple_(key|value)\.weight": "q8_0",
+    r"\.ssm_out\.weight": "q6_k",
+    r"\.attn_qkv_gate\.weight": "q6_k",
+    r"^output\.weight": "q6_k",
+    r"^token_embd\.weight": "q4_k",
+}
+
+
 def gguf(a):
     base, work, out = paths(a)
     if not merged(need(base, "download")):
@@ -227,10 +243,9 @@ def gguf(a):
     if a.quant.upper().startswith("IQ"):
         matrix = importance_matrix(a, base)
         command += ["--imatrix", matrix]
-        if is_qwen4(base):
-            # Two small layers (4 MB together) that the calibration data does not cover. llama.cpp
-            # refuses to go below 4 bits without it, so they keep the 8 bits of the source file.
-            command += ["--tensor-type", "output_hc_down=q8_0", "--tensor-type", "output_hc_up=q8_0"]
+    if is_qwen4(base):
+        for layers, kind in KEEP.items():
+            command += ["--tensor-type", f"{layers}={kind}"]
     part = final.with_suffix(".part")
     run(*command, q8, part, a.quant)
     part.replace(final)
